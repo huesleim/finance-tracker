@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <?!= include('Styles') ?>
+</head>
+<body>
+  <header class="topo">
+    <div class="mes-nav">
+      <button class="icone" id="mesAnterior" aria-label="Mês anterior"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6"/></svg></button>
+      <h1 id="mesTitulo">…</h1>
+      <button class="icone" id="mesSeguinte" aria-label="Mês seguinte"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6"/></svg></button>
+    </div>
+    <nav class="abas" aria-label="Telas">
+      <button data-tela="inicio" class="ativa">Início</button>
+      <button data-tela="carteira">Carteiras</button>
+      <button data-tela="credito">Crédito</button>
+      <button data-tela="planejados">Planejados</button>
+    </nav>
+    <div class="tema">
+      <button class="icone" id="btnTema" aria-label="Tema de cores" aria-haspopup="true" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.500a8.500 8.500 0 1 0 0 17c1.600 0 2-1 1.600-2.200-.5-1.500.4-2.800 2-2.800H18a2.500 2.500 0 0 0 2.500-2.700C20.200 7.500 16.500 3.500 12 3.500z"/><circle cx="8" cy="11" r="1"/><circle cx="11" cy="7.500" r="1"/><circle cx="15.500" cy="8.500" r="1"/></svg></button>
+      <div id="menuTema" role="menu" aria-label="Temas" hidden></div>
+    </div>
+  </header>
+
+  <main>
+    <section id="tela-inicio">
+      <div class="resumo">
+        <div class="bloco principal"><span>Restante</span><strong id="totRestante">–</strong></div>
+        <div class="bloco entra"><span>Entradas</span><strong id="totReceitas">–</strong></div>
+        <div class="bloco sai"><span>Saídas</span><strong id="totDespesas">–</strong></div>
+        <div class="uso"><div class="medidor" id="medidorMes" role="img"><i></i></div><span id="usoMes"></span></div>
+      </div>
+      <div class="colunas">
+        <section>
+          <div class="cabeca"><h2>Lançamentos</h2></div>
+          <div id="lista"></div>
+        </section>
+        <section>
+          <div class="cabeca"><h2>Recorrentes</h2><button class="texto" data-tela="recorrentes">Gerenciar</button></div>
+          <div id="painelFixos"></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="tela-carteira" hidden></section>
+    <section id="tela-credito" hidden></section>
+    <section id="tela-planejados" hidden></section>
+
+    <section id="tela-recorrentes" hidden>
+      <div class="cabeca">
+        <h2>Gerenciar recorrentes</h2>
+        <div class="barra">
+          <button class="secundario" id="btnGerarRec">Lançar os deste mês</button>
+          <button class="secundario" id="btnNovoRec">Novo recorrente</button>
+        </div>
+      </div>
+      <p class="nota">Toque em um recorrente para editar ou desativar.</p>
+      <div id="listaRec"></div>
+    </section>
+  </main>
+
+  <button class="fab" id="fab" aria-label="Novo lançamento">+</button>
+
+  <!-- Formulário de lançamento -->
+  <div class="fundo" id="fundoLanc" hidden>
+    <form class="folha" id="formLanc" autocomplete="off">
+      <h2 id="tituloLanc">Novo lançamento</h2>
+      <div class="segmentos" id="segTipo">
+        <button type="button" data-tipo="despesa" class="ativo">Despesa</button>
+        <button type="button" data-tipo="receita">Receita</button>
+        <button type="button" data-tipo="transferencia">Transferência</button>
+      </div>
+      <div class="combo">
+        <label>Descrição<input name="descricao" required role="combobox" aria-autocomplete="list" aria-controls="sugestoes" aria-expanded="false"></label>
+        <ul id="sugestoes" role="listbox" aria-label="Usados antes" hidden></ul>
+      </div>
+      <div class="linha2">
+        <label><span id="rotuloValor">Valor</span><input name="valor" required inputmode="decimal" placeholder="0,00"></label>
+        <label data-so="data">Data<input name="data" type="date" required></label>
+      </div>
+      <label data-so="carteira">Carteira<select name="carteira_id" required></select></label>
+      <label data-so="transferencia" hidden>Destino<select name="carteira_destino_id"></select></label>
+      <label data-so="despesa receita">Categoria
+        <select name="categoria"></select>
+        <small id="dicaCategoria" class="dica"></small>
+      </label>
+      <label data-so="parcelas" hidden>Parcelas<input name="n_parcelas" type="number" min="1" max="48" value="1"><small id="dicaParcelas" class="dica"></small></label>
+      <label class="marca" data-so="proximos" hidden><input type="checkbox" name="proximos" value="1" checked>Usar também nos próximos meses</label>
+      <label data-so="pessoa" hidden>Pessoa<input name="pessoa" placeholder="quem vai te pagar / de quem veio"></label>
+      <div class="acoes">
+        <button type="button" class="texto esquerda" id="btnExcluirLanc" hidden>Excluir</button>
+        <button type="button" class="secundario" data-fechar>Cancelar</button>
+        <button type="submit" class="primario">Salvar</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Formulário de recorrente -->
+  <div class="fundo" id="fundoRec" hidden>
+    <form class="folha" id="formRec" autocomplete="off">
+      <h2 id="tituloRec">Novo recorrente</h2>
+      <div class="segmentos" id="segTipoRec">
+        <button type="button" data-tipo="despesa" class="ativo">Despesa</button>
+        <button type="button" data-tipo="receita">Receita</button>
+      </div>
+      <label>Descrição<input name="descricao" required></label>
+      <div class="linha2">
+        <label>Valor<input name="valor" required inputmode="decimal" placeholder="0,00"></label>
+        <label>Dia do mês<input name="dia" type="number" min="1" max="31" value="1" required></label>
+      </div>
+      <label>Carteira<select name="carteira_id" required></select></label>
+      <label>Categoria<select name="categoria"></select></label>
+      <div class="linha2">
+        <label>Início<input name="inicio" type="month"></label>
+        <label>Fim (opcional)<input name="fim" type="month"></label>
+      </div>
+      <div class="acoes">
+        <button type="button" class="texto esquerda" id="btnAtivoRec" hidden>Desativar</button>
+        <button type="button" class="secundario" data-fechar>Cancelar</button>
+        <button type="submit" class="primario">Salvar</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Carteira -->
+  <div class="fundo" id="fundoCart" hidden>
+    <form class="folha" id="formCart" autocomplete="off">
+      <h2 id="tituloCart">Nova carteira</h2>
+      <input type="hidden" name="id">
+      <label>Nome<input name="nome" required placeholder="ex.: Itaú"></label>
+      <label>Tipo<select name="tipo">
+        <option value="conta">Conta</option><option value="cartao">Cartão de crédito</option><option value="dinheiro">Dinheiro</option>
+      </select></label>
+      <div class="linha2" id="diasCartao" hidden>
+        <label>Fecha no dia<input name="dia_fechamento" type="number" min="1" max="31"></label>
+        <label>Vence no dia<input name="dia_vencimento" type="number" min="1" max="31"></label>
+      </div>
+      <div class="acoes">
+        <button type="button" class="secundario" data-fechar>Cancelar</button>
+        <button type="submit" class="primario">Salvar</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Investimento -->
+  <div class="fundo" id="fundoInv" hidden>
+    <form class="folha larga" id="formInv" autocomplete="off">
+      <h2 id="tituloInv">Nova aplicação</h2>
+      <input type="hidden" name="id">
+      <div class="lados">
+        <section id="projecaoInv" hidden>
+          <div class="linha2">
+            <label>Projetar por quantos meses?<input id="pMeses" type="number" min="1" max="120" value="12"></label>
+            <label id="campoSelic">Selic (% ao ano)<input id="pSelic" inputmode="decimal"></label>
+            <label id="campoIpca">IPCA (% ao ano)<input id="pIpca" inputmode="decimal"></label>
+          </div>
+          <div id="resultadoInv" aria-live="polite"></div>
+          <p class="nota">Estimativa: supõe que os índices não mudam até lá. <span id="notaIndice"></span></p>
+        </section>
+        <section>
+          <h3>Dados da aplicação</h3>
+          <div class="linha2">
+            <label>Instituição<input name="instituicao" required></label>
+            <label>Nome<input name="nome" required></label>
+          </div>
+          <div class="linha2">
+            <label>Rendimento<select name="tipo_rendimento">
+              <option value="selic">Selic +</option><option value="cdi">% do CDI</option><option value="prefixado">Prefixado</option>
+              <option value="ipca">IPCA +</option><option value="poupanca">Poupança</option>
+            </select></label>
+            <label id="campoTaxa"><span id="rotuloTaxa">Taxa</span><input name="taxa" inputmode="decimal"></label>
+          </div>
+          <label>Vencimento (opcional)<input name="vencimento" type="date"></label>
+          <h3>Aportes</h3>
+          <div id="aportes"></div>
+          <button type="button" class="secundario" id="btnAporte">Novo aporte</button>
+        </section>
+      </div>
+      <div class="acoes">
+        <button type="button" class="texto esquerda" id="btnExcluirInv" hidden>Excluir</button>
+        <button type="button" class="secundario" data-fechar>Cancelar</button>
+        <button type="submit" class="primario">Salvar</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Compra planejada -->
+  <div class="fundo" id="fundoDesejo" hidden>
+    <form class="folha" id="formDesejo" autocomplete="off">
+      <h2 id="tituloDesejo">Nova compra planejada</h2>
+      <input type="hidden" name="original">
+      <label>Link do produto (opcional)<input name="link" type="url" placeholder="Cole aqui para preencher o nome"></label>
+      <label>Item<input name="item" required></label>
+      <label>Preço<input name="preco" required inputmode="decimal" placeholder="0,00"></label>
+      <div class="acoes">
+        <button type="button" class="secundario" data-fechar>Cancelar</button>
+        <button type="submit" class="primario">Salvar</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Comprar planejados -->
+  <div class="fundo" id="fundoCompra" hidden>
+    <form class="folha" id="formCompra" autocomplete="off">
+      <h2 id="tituloCompra"></h2>
+      <div class="linha2">
+        <label>Carteira<select name="carteira_id" required></select></label>
+        <label>Data<input name="data" type="date" required></label>
+      </div>
+      <label id="parcelasCompra">Parcelas<input name="n_parcelas" type="number" min="1" max="48" value="1"></label>
+      <div id="itensCompra"></div>
+      <p class="forte" id="totalCompra"></p>
+      <div class="acoes">
+        <button type="button" class="secundario" data-fechar>Cancelar</button>
+        <button type="submit" class="cheio">Lançar compra</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Confirmação -->
+  <div class="fundo" id="fundoConfirma" hidden>
+    <div class="folha">
+      <p id="textoConfirma"></p>
+      <div class="acoes">
+        <button type="button" class="secundario" data-fechar>Cancelar</button>
+        <button type="button" class="perigo" id="btnConfirma">Excluir</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="dica-flutuante" id="dica" hidden></div>
+  <div class="toast" id="toast" role="status" hidden></div>
+
+  <?!= include('App') ?>
+</body>
+</html>

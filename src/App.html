@@ -1,0 +1,899 @@
+<script>
+  // Estado da tela. Tudo que vem do servidor passa por chamar() → google.script.run.
+  const S = { hoje: '', mes: '', carteiras: [], categorias: [], filtro: '', tela: 'inicio', cartao: '', pedido: 0, tipo: 'despesa', tipoRec: 'despesa', autoCategoria: false, itens: {}, sugestoes: [], edicao: null, carrinho: new Set(), indices: null };
+  const $ = (sel, raiz) => (raiz || document).querySelector(sel);
+  const $$ = (sel, raiz) => Array.from((raiz || document).querySelectorAll(sel));
+  const brl = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
+
+  function chamar(fn, ...args) {
+    return new Promise((ok, erro) => {
+      google.script.run.withSuccessHandler(ok).withFailureHandler(erro)[fn](...args);
+    });
+  }
+
+  function toast(msg, ehErro) {
+    const t = $('#toast');
+    t.textContent = msg; t.className = 'toast' + (ehErro ? ' erro' : ''); t.hidden = false;
+    clearTimeout(toast._t); toast._t = setTimeout(() => { t.hidden = true; }, ehErro ? 5000 : 2500);
+  }
+  const falhou = (e) => toast(e && e.message ? e.message : String(e), true);
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // ---------- datas (texto ISO, igual ao servidor) ----------
+  function somarMeses(mes, k) {
+    const [a, m] = mes.split('-').map(Number);
+    const t = a * 12 + (m - 1) + k;
+    return Math.floor(t / 12) + '-' + String((t % 12) + 1).padStart(2, '0');
+  }
+  const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+  const mesCurto = (mes) => MESES[Number(mes.slice(5, 7)) - 1] + '/' + mes.slice(2, 4);
+  const diaCurto = (data) => data.slice(8, 10) + '/' + data.slice(5, 7);
+  const soma = (lista) => lista.reduce((s, x) => s + x.valor, 0);
+
+  // ---------- temas ----------
+  const TEMAS = { verde: 'Verde e rosa', naval: 'Azul-marinho', lilas: 'Lilás pastel', laranja: 'Cinza e laranja' };
+  function aplicarTema(t) {
+    if (!TEMAS[t]) t = 'verde';
+    document.documentElement.dataset.tema = t;
+    $$('#menuTema button').forEach((b) => b.setAttribute('aria-checked', b.dataset.tema === t));
+    try { localStorage.setItem('tema', t); } catch (e) { /* sem armazenamento: vale o do servidor */ }
+  }
+  let temaLocal = '';
+  try { temaLocal = localStorage.getItem('tema') || ''; } catch (e) { /* idem */ }
+  $('#menuTema').innerHTML = Object.keys(TEMAS).map((t) =>
+    `<button role="menuitemradio" data-tema="${t}"><span class="amostra" data-tema="${t}"><i></i><i></i><i></i></span>${TEMAS[t]}</button>`).join('');
+  aplicarTema(temaLocal);
+  function abrirMenuTema(abrir) { $('#menuTema').hidden = !abrir; $('#btnTema').setAttribute('aria-expanded', abrir); }
+  $('#btnTema').addEventListener('click', (ev) => { ev.stopPropagation(); abrirMenuTema($('#menuTema').hidden); });
+  $('#menuTema').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button'); if (!b) return;
+    aplicarTema(b.dataset.tema); abrirMenuTema(false); $('#btnTema').focus();
+    chamar('api_salvarTema', b.dataset.tema).catch(falhou);
+  });
+  document.addEventListener('click', (ev) => { if (!ev.target.closest('.tema')) abrirMenuTema(false); });
+
+  // ---------- navegação ----------
+  const CARREGAR = { inicio: carregarInicio, carteira: carregarCarteiras, credito: carregarCredito, planejados: carregarPlanejados, recorrentes: carregarRecorrentes };
+
+  async function iniciar() {
+    try {
+      const b = await chamar('api_bootstrap');
+      Object.assign(S, { hoje: b.hoje, mes: b.hoje.slice(0, 7), carteiras: b.carteiras, categorias: b.categorias, indices: b.indices });
+      if (b.tema) aplicarTema(b.tema);
+      carregarTela();
+      carregarSugestoes();
+      buscarSelic();
+    } catch (e) { falhou(e); }
+  }
+  function carregarSugestoes() {
+    chamar('api_sugestoes').then((l) => { S.sugestoes = l; }).catch(() => { /* autofill é opcional */ });
+  }
+  // Meta Selic no Banco Central (série 432). Se falhar, vale o valor guardado em Config.gs.
+  async function buscarSelic() {
+    try {
+      const r = await fetch('https://api.bcb.gov.br/dados/serie/bcdata.sgs.432/dados/ultimos/1?formato=json', { signal: AbortSignal.timeout(8000) });
+      const v = Number((await r.json())[0].valor);
+      if (v > 0 && v < 100) Object.assign(S.indices, { selic: v, doBC: true });
+    } catch (e) { /* segue com o valor guardado */ }
+  }
+
+  function irPara(tela) {
+    S.tela = tela;
+    S.filtro = '';
+    Object.keys(CARREGAR).forEach((t) => { $('#tela-' + t).hidden = t !== tela; });
+    $$('.abas button').forEach((b) => {
+      const ativa = b.dataset.tela === (tela === 'recorrentes' ? 'inicio' : tela);
+      b.classList.toggle('ativa', ativa);
+      if (ativa) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+    });
+    window.scrollTo(0, 0);
+    carregarTela();
+  }
+
+  function carregarTela() {
+    $('#mesTitulo').innerHTML = `${MESES[Number(S.mes.slice(5, 7)) - 1]}<i>·</i><span>${S.mes.slice(0, 4)}</span>`;
+    return CARREGAR[S.tela]();
+  }
+
+  // Busca e desenha. Se a pessoa trocar de mês ou tela antes da resposta, a resposta velha é ignorada.
+  async function buscar(alvo, desenhar, fn, ...args) {
+    const pedido = ++S.pedido;
+    if (!alvo.innerHTML.trim()) alvo.innerHTML = '<p class="vazio">Carregando…</p>';
+    document.body.classList.add('carregando');
+    try {
+      const r = await chamar(fn, ...args);
+      if (pedido === S.pedido) desenhar(r);
+    } catch (e) {
+      if (pedido === S.pedido) { alvo.innerHTML = '<p class="vazio">Não foi possível carregar. Troque de mês ou recarregue a página.</p>'; falhou(e); }
+    } finally {
+      if (pedido === S.pedido) document.body.classList.remove('carregando');
+    }
+  }
+
+  function nomeCarteira(id) {
+    const c = S.carteiras.find((x) => x.id === id);
+    return c ? c.nome : '?';
+  }
+
+  // ---------- linhas ----------
+  const chevron = (d) => `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
+  const SETA = {
+    receita: `<span class="seta" role="img" aria-label="receita">${chevron('M2 12.5 8 4l6 8.5M5.2 13.5 8 9.4l2.8 4.1')}</span>`,
+    despesa: `<span class="seta" role="img" aria-label="despesa">${chevron('M2 3.5 8 12l6-8.5M5.2 2.5 8 6.6l2.8-4.1')}</span>`,
+    transferencia: ''
+  };
+  const LIXEIRA = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10 10.5v5.5M14 10.5v5.5"/></svg>';
+  const LAPIS = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4.5L15.8 4.7l3.5 3.5L8.5 19 4 20zM13.5 7l3.5 3.5"/></svg>';
+  const ELO = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.300l-1 1M14 10a4 4 0 0 0-5.700 0l-3 3A4 4 0 0 0 11 18.700l1-1"/></svg>';
+  const CARRINHO = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h2.5l2.2 10.5h10L20 7H6.2"/><circle cx="9" cy="19" r="1.4"/><circle cx="16.5" cy="19" r="1.4"/></svg>';
+  // A cor vem da aba CATEGORIAS; sem cor válida, cinza.
+  function corDe(nome) {
+    const c = S.categorias.find((x) => x.nome === nome);
+    return c && /^#[0-9a-f]{6}$/i.test(c.cor) ? c.cor : 'var(--fixo)';
+  }
+  // Igual ao rascunho: nome e data à esquerda, valor e categoria à direita, bolinha com a cor da categoria.
+  function linhaLanc(l, sub, dir) {
+    if (l.id) S.itens[l.id] = l;
+    const direita = dir || (l.tipo === 'transferencia' ? `${nomeCarteira(l.carteira_id)} → ${nomeCarteira(l.carteira_destino_id)}` : l.categoria);
+    return `<button class="item bolinha" style="--cor:${corDe(l.categoria)}" ${l.id ? `data-lanc="${esc(l.id)}"` : `data-rec="${esc(l.recorrente_id)}"`}>
+      <span class="desc">${esc(l.descricao)}</span><span class="valor">${SETA[l.tipo] || ''}${brl.format(l.valor)}</span>
+      <span class="sub">${esc(sub)}</span><span class="sub dir">${esc(direita)}</span></button>`;
+  }
+  const linhas = (lista, sub, vazio) => lista.length
+    ? `<div class="lista">${lista.map((l) => linhaLanc(l, sub(l))).join('')}</div>`
+    : `<p class="vazio">${vazio}</p>`;
+  const subData = (l) => [diaCurto(l.data), nomeCarteira(l.carteira_id), l.pessoa].filter(Boolean).join(' · ');
+  const subParcela = (l) => [`parcela ${l.parcela_n} de ${l.n_parcelas || '?'}`, l.pessoa].filter(Boolean).join(' · ');
+
+  // ---------- início ----------
+  function carregarInicio() {
+    return buscar($('#lista'), desenharInicio, 'api_home', S.mes);
+  }
+  function desenharInicio(r) {
+    const t = r.totais;
+    $('#totReceitas').textContent = brl.format(t.receitas);
+    $('#totDespesas').textContent = brl.format(t.despesas);
+    const rest = $('#totRestante');
+    rest.textContent = brl.format(t.restante);
+    rest.closest('.bloco').classList.toggle('devendo', t.restante < 0);
+    const usado = t.receitas > 0 ? Math.min(t.despesas / t.receitas, 1) : t.despesas > 0 ? 1 : 0;
+    $('#medidorMes i').style.width = (100 - usado * 100).toFixed(1) + '%';
+    $('#medidorMes').setAttribute('aria-label', t.receitas > 0 ? `Saídas usam ${Math.round(t.despesas / t.receitas * 100)}% das entradas` : 'Sem entradas neste mês');
+    $('#usoMes').textContent = t.receitas > 0 ? `${Math.round(t.despesas / t.receitas * 100)}% das entradas já saiu` : 'Sem entradas neste mês';
+
+    const diarios = r.lancamentos.filter((l) => !l.compra_id && !l.recorrente_id);
+    const recs = r.lancamentos.filter((l) => l.recorrente_id);
+    const parcelas = r.lancamentos.filter((l) => l.compra_id).sort((a, b) => b.valor - a.valor);
+    $('#lista').innerHTML = linhas(diarios, subData, 'Nenhuma compra ou entrada neste mês. Use o + para lançar.');
+
+    const cartoes = S.carteiras.filter((c) => c.tipo === 'cartao').map((c) => {
+      const daFatura = (l) => l.carteira_id === c.id && l.tipo === 'despesa' && l.mes_fatura === S.mes;
+      const previsto = soma(r.previstos.filter(daFatura));
+      const total = soma(r.lancamentos.filter(daFatura)) + previsto;
+      return `<button class="fatura bolinha" data-cartao="${esc(c.id)}">
+        <span>${esc(c.nome)}<small>vence ${String(c.dia_vencimento).padStart(2, '0')}/${S.mes.slice(5, 7)}${previsto ? ' · com recorrentes previstos' : ''}</small></span>
+        <strong>${brl.format(total)}</strong></button>`;
+    }).join('');
+    const previstos = r.previstos.map((l) => Object.assign({}, l, { id: '' })); // sem id: ainda não é um lançamento
+    $('#painelFixos').innerHTML = cartoes +
+      (recs.length || !previstos.length ? linhas(recs, (l) => 'todo dia ' + Number(l.data.slice(8, 10)) + ' · ' + nomeCarteira(l.carteira_id), 'Nenhum recorrente neste mês.') : '') +
+      (previstos.length ? `<h3>Previstos <small>fora dos totais até serem lançados</small></h3>${linhas(previstos, (l) => 'dia ' + Number(l.data.slice(8, 10)) + ' · ' + nomeCarteira(l.carteira_id), '')}` : '') +
+      (parcelas.length ? `<h3>Parcelas <small>${brl.format(soma(parcelas))}</small></h3>${linhas(parcelas, subParcela, '')}` : '');
+  }
+  $('#painelFixos').addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-cartao]');
+    if (b) { S.cartao = b.dataset.cartao; irPara('credito'); }
+  });
+
+  // ---------- carteiras ----------
+  const TIPO_CARTEIRA = { conta: 'Conta', cartao: 'Cartão de crédito', dinheiro: 'Dinheiro' };
+  function rendimento(i) {
+    const taxa = String(i.taxa).replace('.', ',');
+    return { selic: `Selic + ${taxa}%`, cdi: `${taxa}% do CDI`, prefixado: `${taxa}% ao ano`, ipca: `IPCA + ${taxa}%`, poupanca: 'Poupança' }[i.tipo_rendimento] || 'sem taxa';
+  }
+  function carregarCarteiras() {
+    return buscar($('#tela-carteira'), desenharCarteiras, 'api_resumoCarteiras', S.mes);
+  }
+  function desenharCarteiras(r) {
+    S.investimentos = r.investimentos;
+    const aplicado = r.investimentos.reduce((s, i) => s + i.aplicado, 0);
+    $('#tela-carteira').innerHTML = `
+      <div class="cabeca"><h2>Carteiras</h2><button class="secundario" data-acao="novaCarteira">Nova carteira</button></div>
+      <div class="cartoes">${r.carteiras.map((c) => `
+        <div class="carteira ${c.id === S.filtro ? 'ativa' : ''}">
+          <button class="abrir" data-acao="verCarteira" data-id="${esc(c.id)}" aria-pressed="${c.id === S.filtro}">
+            <b>${esc(c.nome)}</b><small>${TIPO_CARTEIRA[c.tipo] || ''}</small>
+            <span class="par"><span>Saídas<strong>${brl.format(c.saidas)}</strong></span>
+            ${c.tipo === 'cartao' ? '' : `<span>Entradas<strong>${brl.format(c.entradas)}</strong></span>`}</span>
+          </button>
+          <button class="texto" data-acao="editarCarteira" data-id="${esc(c.id)}" aria-label="Editar ${esc(c.nome)}">Editar</button>
+        </div>`).join('')}</div>
+      <div id="extrato"></div>
+      <div class="cabeca"><h2>Investimentos</h2><button class="secundario" data-acao="novoInvestimento">Nova aplicação</button></div>
+      ${r.investimentos.length ? `
+        <div class="resumo so-um"><div class="bloco principal"><span>Total aplicado</span><strong>${brl.format(aplicado)}</strong></div></div>
+        <div class="lista">${r.investimentos.map((i) => `
+          <button class="item" data-acao="verInvestimento" data-id="${esc(i.id)}"><span class="desc">${esc(i.nome)}</span><span class="valor">${brl.format(i.aplicado)}</span>
+          <span class="sub">${esc(i.instituicao)} · ${esc(rendimento(i))}</span><span class="sub dir">ver projeção</span></button>`).join('')}</div>`
+        : '<p class="vazio">Nenhuma aplicação cadastrada.</p>'}`;
+    if (S.filtro) carregarExtrato();
+  }
+  async function carregarExtrato() {
+    const alvo = $('#extrato'), id = S.filtro, mes = S.mes;
+    try {
+      const r = await chamar('api_listarMes', mes, id);
+      if (!alvo.isConnected || id !== S.filtro || mes !== S.mes) return;
+      alvo.innerHTML = `<h3>${esc(nomeCarteira(id))} em ${mesCurto(mes)}</h3>` +
+        linhas(r.lancamentos, (l) => l.compra_id ? subParcela(l) : diaCurto(l.data), 'Nada nesta carteira neste mês.');
+    } catch (e) { falhou(e); }
+  }
+  $('#tela-carteira').addEventListener('click', (ev) => {
+    const b = ev.target.closest('[data-acao]'); if (!b) return;
+    const id = b.dataset.id;
+    if (b.dataset.acao === 'verCarteira') {
+      S.filtro = S.filtro === id ? '' : id;
+      $$('.carteira').forEach((c) => {
+        const a = $('.abrir', c), sel = a.dataset.id === S.filtro;
+        c.classList.toggle('ativa', sel); a.setAttribute('aria-pressed', sel);
+      });
+      if (S.filtro) carregarExtrato(); else $('#extrato').innerHTML = '';
+    }
+    if (b.dataset.acao === 'novaCarteira') abrirCarteira(null);
+    if (b.dataset.acao === 'editarCarteira') abrirCarteira(S.carteiras.find((c) => c.id === id));
+    if (b.dataset.acao === 'novoInvestimento') abrirInvestimento(null);
+    if (b.dataset.acao === 'verInvestimento') abrirInvestimento(S.investimentos.find((i) => i.id === id));
+  });
+  function abrirCarteira(c) {
+    const f = $('#formCart'); f.reset();
+    f.id.value = c ? c.id : '';
+    if (c) ['nome', 'tipo', 'dia_fechamento', 'dia_vencimento'].forEach((k) => { f.elements[k].value = c[k]; });
+    f.tipo.disabled = !!c;
+    $('#tituloCart').textContent = c ? 'Editar carteira' : 'Nova carteira';
+    $('#diasCartao').hidden = f.tipo.value !== 'cartao';
+    $('#fundoCart').hidden = false;
+  }
+  $('#formCart').tipo.addEventListener('change', (ev) => { $('#diasCartao').hidden = ev.target.value !== 'cartao'; });
+
+  // ---------- investimento: projeção + edição ----------
+  const formInv = $('#formInv');
+  const paraCampo = (v) => v === '' || v == null ? '' : Number(v).toFixed(2).replace('.', ',');
+  function linhaAporte(a) {
+    return `<div class="aporte"><label>Valor<input data-k="valor" required inputmode="decimal" placeholder="0,00" value="${esc(paraCampo(a.valor))}"></label>
+      <label>Data<input data-k="data" type="date" required value="${esc(a.data)}"></label>
+      <button type="button" class="texto" data-tirar aria-label="Remover aporte">Remover</button></div>`;
+  }
+  function abrirInvestimento(i) {
+    formInv.reset();
+    formInv.elements.id.value = i ? i.id : '';
+    if (i) ['instituicao', 'nome', 'tipo_rendimento', 'vencimento'].forEach((k) => { formInv.elements[k].value = i[k]; });
+    if (i) formInv.taxa.value = String(i.taxa).replace('.', ',');
+    $('#aportes').innerHTML = (i ? i.aportes : [{ valor: '', data: S.hoje }]).map(linhaAporte).join('');
+    $('#tituloInv').textContent = i ? i.nome : 'Nova aplicação';
+    $('#btnExcluirInv').hidden = !i;
+    $('#projecaoInv').hidden = !i;
+    campoTaxa();
+    if (i) {
+      const usaSelic = i.tipo_rendimento === 'selic' || i.tipo_rendimento === 'cdi';
+      $('#campoSelic').hidden = !usaSelic;
+      $('#campoIpca').hidden = i.tipo_rendimento !== 'ipca';
+      $('#pSelic').value = String(S.indices.selic).replace('.', ',');
+      $('#pIpca').value = String(S.indices.ipca).replace('.', ',');
+      $('#notaIndice').textContent = usaSelic
+        ? (S.indices.doBC ? 'Selic atual, do Banco Central.' : `Selic de ${S.indices.referencia.split('-').reverse().join('/')}. Confira se mudou.`)
+        : i.tipo_rendimento === 'ipca' ? 'O IPCA é uma previsão. Ajuste se quiser.' : '';
+      S.pontos = [];
+      $('#resultadoInv').innerHTML = '<p class="vazio">Calculando…</p>';
+      projetar(i.id);
+    }
+    $('#fundoInv').hidden = false;
+  }
+  function campoTaxa() {
+    const t = formInv.tipo_rendimento.value;
+    $('#campoTaxa').hidden = t === 'poupanca';
+    $('#rotuloTaxa').textContent = { selic: 'Selic + (% ao ano)', cdi: '% do CDI', prefixado: 'Taxa (% ao ano)', ipca: 'IPCA + (% ao ano)' }[t] || '';
+  }
+  formInv.tipo_rendimento.addEventListener('change', campoTaxa);
+  $('#btnAporte').addEventListener('click', () => { $('#aportes').insertAdjacentHTML('beforeend', linhaAporte({ valor: '', data: S.hoje })); });
+  $('#aportes').addEventListener('click', (ev) => { const b = ev.target.closest('[data-tirar]'); if (b) b.closest('.aporte').remove(); });
+
+  async function projetar(id) {
+    const pedido = projetar._n = (projetar._n || 0) + 1;
+    try {
+      const pontos = await chamar('api_projetarInvestimento', id, { selic: $('#pSelic').value, ipca: $('#pIpca').value });
+      if (pedido !== projetar._n) return;
+      S.pontos = pontos;
+      desenharProjecao();
+    } catch (e) { if (pedido === projetar._n) falhou(e); }
+  }
+  ['#pSelic', '#pIpca'].forEach((sel) => $(sel).addEventListener('input', () => {
+    clearTimeout(projetar._t);
+    projetar._t = setTimeout(() => { if (Number($(sel).value.replace(',', '.')) >= 0 && $(sel).value.trim()) projetar(formInv.elements.id.value); }, 500);
+  }));
+  $('#pMeses').addEventListener('input', desenharProjecao);
+
+  function desenharProjecao() {
+    const alvo = $('#resultadoInv');
+    const pedidos = Math.floor(Number($('#pMeses').value));
+    if (!S.pontos.length) return;
+    if (!(pedidos >= 1)) { alvo.innerHTML = '<p class="vazio">Informe quantos meses projetar.</p>'; return; }
+    const n = Math.min(pedidos, S.pontos.length - 1);
+    const p = S.pontos[n];
+    const aviso = pedidos > n ? `<p class="nota">A aplicação vence antes: a projeção vai até ${mesCurto(p.data)} (${n} meses).</p>` : '';
+    const linha = (rot, v) => v ? `<div><dt>${rot}</dt><dd>${brl.format(v)}</dd></div>` : '';
+    alvo.innerHTML = `${aviso}
+      <p class="destaque"><span>Você teria em ${mesCurto(p.data)}, já sem imposto</span><strong>${brl.format(p.liquido)}</strong></p>
+      <dl class="contas">${linha('Aplicado', p.aplicado)}${linha('Rendeu', p.bruto - p.aplicado)}${linha('Imposto de renda', -p.ir)}${linha('IOF', -p.iof)}${linha('Custódia da B3', -p.custodia)}
+        <div class="forte"><dt>Ganho líquido</dt><dd>${brl.format(p.liquido - p.aplicado)}</dd></div></dl>
+      <div id="graficoInv"></div>`;
+    graficoLinha($('#graficoInv'), S.pontos.slice(0, n + 1));
+  }
+  // Linha do valor líquido, com o aplicado de referência. Passe o mouse (ou o dedo) para ler cada mês.
+  function graficoLinha(alvo, pts) {
+    const W = Math.max(alvo.clientWidth, 240), H = 150, T = 22, B = 20;
+    const min = pts[0].aplicado, max = Math.max(...pts.map((p) => p.liquido), min + 1);
+    const x = (i) => 1 + i / Math.max(pts.length - 1, 1) * (W - 8);
+    const y = (v) => T + (1 - (v - min) / (max - min)) * (H - T - B);
+    const d = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(p.liquido).toFixed(1)}`).join('');
+    const fim = pts.length - 1;
+    alvo.innerHTML = `<svg class="grafico" width="${W}" height="${H}" role="img" aria-label="Valor líquido mês a mês, de ${brl.format(min)} a ${brl.format(pts[fim].liquido)}">
+      <line x1="0" x2="${W}" y1="${y(min)}" y2="${y(min)}" class="base"/>
+      <path d="${d}" class="traco"/><circle r="4.5" cx="${x(fim)}" cy="${y(pts[fim].liquido)}"/>
+      <text x="0" y="${H - 4}">${mesCurto(pts[0].data)}</text><text x="${W}" y="${H - 4}" text-anchor="end">${mesCurto(pts[fim].data)}</text>
+      <text class="leitura" x="0" y="13"></text></svg>`;
+    const svg = $('svg', alvo), bola = $('circle', svg), leitura = $('.leitura', svg);
+    const marcar = (i) => {
+      bola.setAttribute('cx', x(i)); bola.setAttribute('cy', y(pts[i].liquido));
+      leitura.textContent = `${mesCurto(pts[i].data)}: ${brl.format(pts[i].liquido)}`;
+    };
+    marcar(fim);
+    svg.addEventListener('pointermove', (ev) => marcar(Math.max(0, Math.min(fim, Math.round((ev.clientX - svg.getBoundingClientRect().left) / W * fim)))));
+    svg.addEventListener('pointerleave', () => marcar(fim));
+  }
+  formInv.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('button[type=submit]', formInv); btn.disabled = true;
+    const dados = Object.fromEntries(new FormData(formInv).entries());
+    dados.aportes = $$('.aporte', formInv).map((l) => ({ valor: $('[data-k=valor]', l).value, data: $('[data-k=data]', l).value }));
+    try {
+      await chamar('api_salvarInvestimento', dados);
+      $('#fundoInv').hidden = true; toast('Aplicação salva.'); carregarTela();
+    } catch (e) { falhou(e); } finally { btn.disabled = false; }
+  });
+  $('#btnExcluirInv').addEventListener('click', () => {
+    const id = formInv.elements.id.value;
+    confirmar(`Excluir "${formInv.nome.value}" e os aportes dela?`, () => chamar('api_excluirInvestimento', id));
+  });
+
+  // Formulários simples: envia, fecha, avisa e recarrega a tela.
+  function ligarForm(sel, fn, msg, depois) {
+    const f = $(sel);
+    f.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = $('button[type=submit]', f); btn.disabled = true;
+      try {
+        await chamar(fn, Object.fromEntries(new FormData(f).entries()));
+        f.closest('.fundo').hidden = true; toast(msg);
+        if (depois) await depois();
+        carregarTela();
+      } catch (e) { falhou(e); } finally { btn.disabled = false; }
+    });
+  }
+  ligarForm('#formCart', 'api_salvarCarteira', 'Carteira salva.', async () => { S.carteiras = (await chamar('api_bootstrap')).carteiras; });
+  ligarForm('#formDesejo', 'api_salvarDesejo', 'Compra planejada salva.', () => { const f = $('#formDesejo'); if (S.carrinho.delete(f.original.value)) S.carrinho.add(f.item.value.trim()); });
+
+  // ---------- crédito ----------
+  function carregarCredito() {
+    return buscar($('#tela-credito'), desenharCredito, 'api_credito', S.mes, S.cartao);
+  }
+  // Cor do pedaço: do tom apagado (falta muito) ao cheio (última parcela). Recorrente é cinza.
+  function tom(restantes, duracao) {
+    if (restantes === '') return 'var(--fixo)';
+    const t = 1 - Math.min(restantes / duracao, 1);
+    return `color-mix(in srgb, var(--vivo) ${Math.round(t * 100)}%, var(--apagado))`;
+  }
+  const ehUltima = (i) => i.restantes === 0 && !!i.n_parcelas;
+  const ordemFim = (itens) => itens.slice().sort((a, b) => (a.restantes === '' ? 99 : a.restantes) - (b.restantes === '' ? 99 : b.restantes) || b.valor - a.valor);
+  function dicaParcela(i) {
+    const fase = i.restantes === '' ? 'recorrente' : !i.n_parcelas ? 'compra única' : i.restantes === 0 ? `última parcela (${i.n_parcelas} de ${i.n_parcelas})` : `parcela ${i.parcela_n} de ${i.n_parcelas}`;
+    return `${i.descricao}: ${brl.format(i.valor)}, ${fase}`;
+  }
+  // Dica única, usada por qualquer elemento com data-dica (mouse ou toque).
+  function mostrarDica(ev) {
+    const alvo = ev.target.closest && ev.target.closest('[data-dica]');
+    const d = $('#dica');
+    d.hidden = !alvo;
+    if (!alvo) return;
+    d.textContent = alvo.dataset.dica;
+    const q = alvo.getBoundingClientRect();
+    d.style.left = Math.max(8, Math.min(innerWidth - d.offsetWidth - 8, q.left + q.width / 2 - d.offsetWidth / 2)) + 'px';
+    d.style.top = Math.max(8, q.top - d.offsetHeight - 8) + 'px';
+  }
+  document.addEventListener('pointerover', mostrarDica);
+  document.addEventListener('pointerdown', mostrarDica);
+  window.addEventListener('scroll', () => { $('#dica').hidden = true; }, { passive: true });
+
+  function desenharCredito(r) {
+    const tela = $('#tela-credito');
+    if (!r.cartao) { tela.innerHTML = '<p class="vazio">Nenhum cartão cadastrado. Crie um em Carteiras.</p>'; return; }
+    const cartoes = S.carteiras.filter((c) => c.tipo === 'cartao');
+    const total = r.projecao[0].total;
+    const previsto = total - soma(r.itens);
+    const maior = Math.max(...r.projecao.map((p) => p.total), 1);
+    const duracao = Math.max(...r.projecao[0].itens.map((i) => i.restantes || 0), 1);
+    const proxima = r.projecao[1];
+    tela.innerHTML = `
+      ${cartoes.length > 1 ? `<label class="escolha">Cartão<select id="trocaCartao">${cartoes.map((c) => `<option value="${esc(c.id)}" ${c.id === r.cartao.id ? 'selected' : ''}>${esc(c.nome)}</option>`).join('')}</select></label>` : ''}
+      <div class="resumo">
+        <div class="bloco principal gasto"><span>Fatura de ${mesCurto(S.mes)} · fecha dia ${esc(r.cartao.dia_fechamento)}, vence ${diaCurto(r.vencimento)}${previsto > 0.004 ? ` · inclui ${brl.format(previsto)} de recorrentes previstos` : ''}</span><strong>${brl.format(total)}</strong></div>
+        <div class="bloco"><span>Anterior, ${mesCurto(somarMeses(S.mes, -1))}</span><strong>${r.anterior == null ? 'sem dados' : brl.format(r.anterior)}</strong></div>
+        <div class="bloco"><span>Próxima, ${mesCurto(proxima.mes)}</span><strong>${brl.format(proxima.total)}</strong></div>
+      </div>
+      <div class="cabeca"><h2>Próximas faturas</h2>
+        <p class="legenda"><span><i style="background:${tom(duracao, duracao)}"></i><i style="background:${tom(duracao / 2, duracao)}"></i><i style="background:${tom(1, duracao)}"></i>perto de acabar</span><span><i class="ultima"></i>última parcela</span><span><i style="background:${tom('', 1)}"></i>recorrente</span></p></div>
+      <p class="nota">Parcelas já lançadas e recorrentes ativos. Compras novas aumentam esses valores. Cada tracinho embaixo da barra é uma parcela que acaba naquele mês. Toque para ver qual é.</p>
+      <ol class="projecao">${r.projecao.map((p) => {
+        const acabam = p.itens.filter(ehUltima);
+        return `<li><span class="mes">${mesCurto(p.mes)}</span>
+          <span class="trilho"><span class="barra-fatura" style="width:${(p.total / maior * 100).toFixed(1)}%">${ordemFim(p.itens).map((i) =>
+            `<i ${ehUltima(i) ? 'class="ultima"' : ''} style="flex-grow:${i.valor};background-color:${tom(i.restantes, duracao)}" data-dica="${esc(dicaParcela(i))}"></i>`).join('')}</span></span>
+          <span class="valor">${brl.format(p.total)}</span>
+          <span class="dif">${p.diferenca ? (p.diferenca < 0 ? '−' : '+') + brl.format(Math.abs(p.diferenca)) : ''}</span>
+          ${acabam.length ? `<span class="fila" role="img" aria-label="${acabam.length} ${acabam.length === 1 ? 'parcela acaba' : 'parcelas acabam'}: ${esc(acabam.map((x) => x.descricao).join(', '))}">${acabam.map((x) => `<i data-dica="${esc(dicaParcela(x))}"></i>`).join('')}</span>` : ''}</li>`;
+      }).join('')}</ol>
+      <div class="colunas">
+        <section><div class="cabeca"><h2>Parcelas em aberto</h2></div>
+          ${r.parcelas.length ? `<div class="lista">${r.parcelas.map((p) =>
+            linhaLanc(p, `parcela ${p.parcela_n} de ${p.n_parcelas} · acaba em ${mesCurto(p.termina)}`, `falta ${brl.format(p.falta)}`)).join('')}</div>`
+            : '<p class="vazio">Nenhuma parcela em aberto.</p>'}</section>
+        <section><div class="cabeca"><h2>Itens da fatura</h2></div>
+          ${linhas(r.itens, (l) => l.compra_id ? subParcela(l) : l.recorrente_id ? 'recorrente' : diaCurto(l.data), 'Nada nesta fatura.')}</section>
+      </div>`;
+  }
+  $('#tela-credito').addEventListener('change', (ev) => {
+    if (ev.target.id === 'trocaCartao') { S.cartao = ev.target.value; carregarCredito(); }
+  });
+
+  // ---------- planejados ----------
+  function carregarPlanejados() {
+    return buscar($('#tela-planejados'), desenharPlanejados, 'api_planejados');
+  }
+  function desenharPlanejados(r) {
+    S.plano = r;
+    const abertos = r.desejos.filter((d) => !d.comprado);
+    const comprados = r.desejos.filter((d) => d.comprado);
+    S.carrinho.forEach((nome) => { if (!abertos.some((d) => d.item === nome)) S.carrinho.delete(nome); });
+    $('#tela-planejados').innerHTML = `<div class="colunas">
+      <section>
+        <div class="cabeca"><h2>Compras planejadas</h2><button class="secundario" data-acao="novo">Nova compra</button></div>
+        <div class="resumo so-um"><div class="bloco principal"><span id="rotuloPlano"></span><strong id="totalPlano"></strong></div></div>
+        ${abertos.length ? `<div class="lista">${abertos.map((d) => `
+          <div class="desejo" data-linha="${esc(d.item)}">
+            <button class="abrir" data-acao="marcar" data-item="${esc(d.item)}" aria-pressed="false" aria-label="Pôr ${esc(d.item)} na conta, ${brl.format(d.preco)}">
+              <span class="carrinho">${CARRINHO}</span><span class="desc">${esc(d.item)}</span><span class="valor">${brl.format(d.preco)}</span></button>
+            ${/^https?:\/\//i.test(d.link) ? `<a class="mini" href="${esc(d.link)}" target="_blank" rel="noopener" aria-label="Abrir link de ${esc(d.item)}">${ELO}</a>` : ''}
+            <button class="mini" data-acao="editar" data-item="${esc(d.item)}" aria-label="Editar ${esc(d.item)}">${LAPIS}</button>
+            <button class="mini apagar" data-acao="excluir" data-item="${esc(d.item)}" aria-label="Apagar ${esc(d.item)}">${LIXEIRA}</button>
+          </div>`).join('')}</div>` : '<p class="vazio">Nenhuma compra planejada.</p>'}
+        ${comprados.length ? `<h3>Comprados</h3><div class="lista">${comprados.map((d) => `
+          <div class="desejo inativo"><span class="abrir"><span class="desc">${esc(d.item)}</span><span class="valor">${brl.format(d.preco)}</span></span>
+            <button class="texto" data-acao="voltar" data-item="${esc(d.item)}">Voltar para a lista</button>
+            <button class="mini apagar" data-acao="excluir" data-item="${esc(d.item)}" aria-label="Apagar ${esc(d.item)}">${LIXEIRA}</button></div>`).join('')}</div>` : ''}
+      </section>
+      <section id="impacto"></section></div>`;
+    atualizarEscolha();
+  }
+  const escolhidos = () => S.plano.desejos.filter((d) => !d.comprado && S.carrinho.has(d.item));
+
+  // Marca as linhas escolhidas e refaz a conta.
+  function atualizarEscolha() {
+    const abertos = S.plano.desejos.filter((d) => !d.comprado), lista = escolhidos();
+    $$('.desejo[data-linha]').forEach((l) => {
+      const sel = S.carrinho.has(l.dataset.linha);
+      l.classList.toggle('ativa', sel); $('.abrir', l).setAttribute('aria-pressed', sel);
+    });
+    const alvo = lista.length ? lista : abertos;
+    $('#rotuloPlano').textContent = lista.length ? `${lista.length} de ${abertos.length} ${lista.length === 1 ? 'escolhido' : 'escolhidos'}` : `${abertos.length} ${abertos.length === 1 ? 'item' : 'itens'} por comprar`;
+    $('#totalPlano').textContent = brl.format(alvo.reduce((s, d) => s + d.preco, 0));
+    desenharImpacto();
+  }
+
+  // O que acontece com o mês e com as faturas se comprar tudo o que está escolhido.
+  function desenharImpacto() {
+    const alvo = $('#impacto'), r = S.plano, lista = escolhidos();
+    if (!lista.length) {
+      alvo.innerHTML = r.desejos.some((d) => !d.comprado) ? `<div class="janela"><div class="cabeca"><h2>E se eu comprar?</h2></div>
+        <p class="frase">Toque nos itens para somar. Aqui aparece quanto sobra em ${mesCurto(r.mes)} e como ficam as próximas faturas.</p></div>` : '';
+      return;
+    }
+    const n = S.vezes || 6;
+    const preco = lista.reduce((s, d) => s + d.preco, 0);
+    const nome = lista.length === 1 ? lista[0].item : `${lista.length} itens`;
+    const depois = r.restante - preco;
+    const fatia = r.restante > 0 ? Math.min(preco / r.restante, 1) * 100 : 100;
+    let credito = '';
+    if (r.cartao) {
+      const base = (m) => { const p = r.projecao.find((x) => x.mes === m); return p ? p.total : r.projecao[r.projecao.length - 1].total; };
+      const parcela = preco / n;
+      const meses = Array.from({ length: Math.max(n + 1, 4) }, (_, k) => {
+        const mes = somarMeses(r.primeiraFatura, k);
+        return { mes, base: base(mes), extra: k < n ? parcela : 0 };
+      });
+      const maior = Math.max(...meses.map((m) => m.base + m.extra), 1);
+      credito = `<h3>No ${esc(r.cartao.nome)}</h3>
+        <div class="segmentos" role="group" aria-label="Número de parcelas">${[1, 2, 3, 6, 10, 12].map((v) => `<button data-acao="vezes" data-n="${v}" class="${v === n ? 'ativo' : ''}" aria-pressed="${v === n}">${v}x</button>`).join('')}</div>
+        <p class="frase"><b>${n}x de ${brl.format(parcela)}</b>. A fatura de ${mesCurto(meses[0].mes)} vai de ${brl.format(meses[0].base)} para ${brl.format(meses[0].base + parcela)}. Última parcela em ${mesCurto(somarMeses(r.primeiraFatura, n - 1))}.</p>
+        <ol class="projecao compacta">${meses.map((m) => `<li><span class="mes">${mesCurto(m.mes)}</span>
+          <span class="trilho"><span class="barra-fatura" style="width:${((m.base + m.extra) / maior * 100).toFixed(1)}%">
+            <i style="flex-grow:${m.base};background:var(--medio)" data-dica="Já comprometido: ${brl.format(m.base)}"></i>${m.extra ? `<i style="flex-grow:${m.extra};background:var(--contraste)" data-dica="${esc(nome)}: ${brl.format(m.extra)}"></i>` : ''}</span></span>
+          <span class="valor">${brl.format(m.base + m.extra)}</span></li>`).join('')}</ol>
+        <p class="legenda"><span><i style="background:var(--medio)"></i>já comprometido</span><span><i style="background:var(--contraste)"></i>${lista.length === 1 ? 'esta compra' : 'estas compras'}</span></p>`;
+    }
+    alvo.innerHTML = `<div class="janela">
+      <div class="cabeca"><h2>Se comprar ${esc(nome)}</h2><strong class="contraste">${brl.format(preco)}</strong></div>
+      ${lista.length > 1 ? `<p class="frase">${lista.map((d) => esc(d.item)).join(', ')}</p>` : ''}
+      <h3>À vista, no débito</h3>
+      <p class="antes-depois"><span>Restante de ${mesCurto(r.mes)}<strong>${brl.format(r.restante)}</strong></span><span>Depois da compra<strong class="${depois < 0 ? 'neg' : 'contraste'}">${brl.format(depois)}</strong></span></p>
+      <div class="medidor" role="img" aria-label="A compra usa ${Math.round(fatia)}% do restante"><i style="width:${(100 - fatia).toFixed(1)}%"></i></div>
+      <p class="frase">${r.restante <= 0 ? 'Este mês já está sem sobra.' : preco > r.restante ? `Faltam ${brl.format(-depois)} para caber neste mês.` : `Usa ${Math.round(fatia)}% do que sobra no mês.`}</p>
+      ${credito}
+      <div class="acoes"><button class="secundario" data-acao="comprar" data-n="0">Comprar no débito</button>
+        ${r.cartao ? `<button class="cheio" data-acao="comprar" data-n="${n}">Comprar em ${n}x</button>` : ''}</div>
+    </div>`;
+  }
+  $('#tela-planejados').addEventListener('click', async (ev) => {
+    const b = ev.target.closest('[data-acao]'); if (!b) return;
+    const acao = b.dataset.acao, nome = b.dataset.item;
+    const f = $('#formDesejo');
+    if (acao === 'novo' || acao === 'editar') {
+      const d = acao === 'editar' ? S.plano.desejos.find((x) => x.item === nome) : null;
+      f.reset();
+      f.original.value = d ? d.item : '';
+      if (d) { f.item.value = d.item; f.preco.value = paraCampo(d.preco); f.link.value = d.link; }
+      $('#tituloDesejo').textContent = d ? 'Editar compra planejada' : 'Nova compra planejada';
+      $('#fundoDesejo').hidden = false;
+      if (!d) f.link.focus();
+    }
+    if (acao === 'marcar') { if (!S.carrinho.delete(nome)) S.carrinho.add(nome); atualizarEscolha(); }
+    if (acao === 'vezes') { S.vezes = Number(b.dataset.n); desenharImpacto(); }
+    if (acao === 'comprar') abrirCompra(Number(b.dataset.n));
+    if (acao === 'excluir') confirmar(`Apagar "${nome}" dos planejados?`, () => chamar('api_excluirDesejo', nome));
+    if (acao === 'voltar') { try { await chamar('api_marcarDesejo', nome, false); } catch (e) { falhou(e); } carregarPlanejados(); }
+  });
+
+  // Nome do produto a partir do endereço: pega o trecho mais longo com palavras e tira os códigos.
+  function nomeDoLink(link) {
+    let u; try { u = new URL(link.trim()); } catch (e) { return ''; }
+    const trechos = u.pathname.split('/').map((t) => { try { return decodeURIComponent(t); } catch (e) { return t; } });
+    const palavras = (t) => t.replace(/\.html?$/i, '').split(/[-_+\s]+/).filter((p) => p && !/^(MLB|JM|p|dp|i|ref)$/i.test(p) && !/^\d{4,}$/.test(p) && !/^(?=.*\d)[A-Z0-9]{9,}$/i.test(p));
+    const melhor = trechos.map(palavras).sort((a, b) => b.length - a.length)[0] || [];
+    const nome = melhor.length > 1 ? melhor.slice(0, 8).join(' ') : '';
+    return nome.charAt(0).toUpperCase() + nome.slice(1);
+  }
+  $('#formDesejo').link.addEventListener('input', () => {
+    const f = $('#formDesejo');
+    if (f.item.value.trim()) return; // não troca um nome já digitado
+    const nome = nomeDoLink(f.link.value);
+    if (nome) { f.item.value = nome; f.preco.focus(); }
+  });
+
+  // Confirma a compra: cada item vira um lançamento e sai da lista.
+  const formCompra = $('#formCompra');
+  async function abrirCompra(n) {
+    const lista = escolhidos(), cartao = S.plano.cartao;
+    formCompra.reset();
+    $('#tituloCompra').textContent = lista.length === 1 ? 'Comprar ' + lista[0].item : `Comprar ${lista.length} itens`;
+    opcoesCarteiras(formCompra.carteira_id, '', 'despesa');
+    const conta = S.carteiras.find((c) => c.tipo !== 'cartao');
+    formCompra.carteira_id.value = n && cartao ? cartao.id : conta ? conta.id : '';
+    formCompra.n_parcelas.value = n || 1;
+    formCompra.data.value = S.hoje;
+    $('#itensCompra').innerHTML = lista.map((d) => `<div class="item-compra" data-item="${esc(d.item)}"><b>${esc(d.item)}</b>
+      <div class="linha2"><label>Valor<input data-k="valor" required inputmode="decimal" value="${esc(paraCampo(d.preco))}"></label>
+      <label>Categoria<select data-k="categoria" required></select></label></div></div>`).join('');
+    $$('[data-k=categoria]', formCompra).forEach((s) => opcoesCategorias(s, 'despesa'));
+    camposCompra();
+    $('#fundoCompra').hidden = false;
+    $$('.item-compra', formCompra).forEach(async (l) => {
+      const sel = $('[data-k=categoria]', l);
+      try { const c = await chamar('api_sugerirCategoria', l.dataset.item); if (c && !sel.value) sel.value = c; } catch (e) { /* opcional */ }
+    });
+  }
+  function camposCompra() {
+    const c = S.carteiras.find((x) => x.id === formCompra.carteira_id.value);
+    const noCartao = !!c && c.tipo === 'cartao';
+    $('#parcelasCompra').hidden = !noCartao;
+    const total = $$('[data-k=valor]', formCompra).reduce((s, i) => s + (Number(i.value.replace(/[R$\s.]/g, '').replace(',', '.')) || 0), 0);
+    const n = noCartao ? Number(formCompra.n_parcelas.value) || 1 : 1;
+    $('#totalCompra').textContent = `Total ${brl.format(total)}${n > 1 ? `, em ${n}x de ${brl.format(total / n)}` : ''}`;
+  }
+  formCompra.addEventListener('input', camposCompra);
+  formCompra.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('button[type=submit]', formCompra); btn.disabled = true;
+    const itens = $$('.item-compra', formCompra).map((l) => ({ item: l.dataset.item, valor: $('[data-k=valor]', l).value, categoria: $('[data-k=categoria]', l).value }));
+    try {
+      await chamar('api_comprarDesejos', {
+        data: formCompra.data.value, carteira_id: formCompra.carteira_id.value, itens,
+        n_parcelas: $('#parcelasCompra').hidden ? 1 : formCompra.n_parcelas.value
+      });
+      $('#fundoCompra').hidden = true;
+      toast(itens.length === 1 ? 'Compra lançada.' : `${itens.length} compras lançadas.`);
+      carregarTela(); carregarSugestoes();
+    } catch (e) { falhou(e); } finally { btn.disabled = false; }
+  });
+
+  // ---------- excluir ----------
+  let aConfirmar = null;
+  function confirmar(texto, acao) {
+    $('#textoConfirma').textContent = texto;
+    aConfirmar = acao;
+    $('#fundoConfirma').hidden = false;
+    $('#btnConfirma').focus();
+  }
+  // Tocar em qualquer lançamento, em qualquer tela, abre a edição.
+  $('main').addEventListener('click', (ev) => {
+    const item = ev.target.closest('button.item'); if (!item) return;
+    if (item.dataset.lanc) abrirEdicao(S.itens[item.dataset.lanc]);
+    if (item.dataset.rec) abrirRecorrente(item.dataset.rec);
+  });
+  $('#btnConfirma').addEventListener('click', async () => {
+    const btn = $('#btnConfirma'); btn.disabled = true;
+    try {
+      await aConfirmar();
+      $$('.fundo').forEach((f) => { f.hidden = true; }); toast('Excluído.'); carregarTela(); carregarSugestoes();
+    } catch (e) { falhou(e); } finally { btn.disabled = false; }
+  });
+
+  // ---------- formulário de lançamento ----------
+  const form = $('#formLanc');
+  function opcoesCarteiras(sel, excetoId, tipo) {
+    const atual = sel.value;
+    const lista = S.carteiras.filter((c) => c.id !== excetoId && (tipo === 'despesa' || c.tipo !== 'cartao')); // cartão só recebe despesa
+    sel.innerHTML = lista.map((c) => `<option value="${esc(c.id)}">${esc(c.nome)}</option>`).join('') || '<option value="">Cadastre outra carteira</option>';
+    if (lista.some((c) => c.id === atual)) sel.value = atual;
+  }
+  function opcoesCategorias(sel, tipo) {
+    sel.innerHTML = '<option value="">Escolha…</option>' + S.categorias.filter((c) => c.tipo === tipo)
+      .map((c) => `<option>${esc(c.nome)}</option>`).join('');
+  }
+  const ehParcela = () => !!(S.edicao && S.edicao.lanc && S.edicao.lanc.compra_id);
+  const ehRec = () => !!(S.edicao && S.edicao.lanc && S.edicao.lanc.recorrente_id);
+  // Explica o efeito do valor e do número de parcelas antes de salvar.
+  function resumoParcelas() {
+    const el = $('#dicaParcelas'), n = Number(form.n_parcelas.value) || 1;
+    const valor = Number(form.valor.value.replace(/[R$\s.]/g, '').replace(',', '.')) || 0;
+    $('#rotuloValor').textContent = ehParcela() ? 'Valor da parcela' : 'Valor';
+    el.textContent = '';
+    if (ehParcela()) {
+      const l = S.edicao.lanc, k = Number(l.parcela_n), de = Number(l.n_parcelas);
+      if (n < k) el.textContent = `Esta já é a parcela ${k}. O total não pode ser menor.`;
+      else if (n < de) el.textContent = `Apaga ${de - n === 1 ? 'a parcela ' + de : `as parcelas ${n + 1} a ${de}`}.`;
+      else if (n > de) el.textContent = `Cria ${n - de === 1 ? 'a parcela ' + n : `as parcelas ${de + 1} a ${n}`}, depois da última.`;
+      if (valor !== l.valor) el.textContent += ` O valor novo vale da parcela ${k} em diante.`;
+    } else if (n > 1 && valor) el.textContent = `${n}x de ${brl.format(valor / n)}`;
+  }
+  ['valor', 'n_parcelas'].forEach((k) => form.elements[k].addEventListener('input', resumoParcelas));
+
+  function atualizarCampos() {
+    const t = S.tipo;
+    const cart = S.carteiras.find((c) => c.id === form.carteira_id.value);
+    const cat = form.categoria.value;
+    $$('[data-so]', form).forEach((el) => {
+      const so = el.dataset.so;
+      let ver = so.split(' ').includes(t);
+      if (so === 'parcelas') ver = t === 'despesa' && !ehRec() && (ehParcela() || (cart && cart.tipo === 'cartao'));
+      if (so === 'proximos') ver = ehRec();
+      if (so === 'data') ver = !ehParcela();
+      if (so === 'carteira') ver = !ehParcela();
+      if (so === 'pessoa') ver = cat === 'Empréstimo' || cat === 'Reembolso';
+      el.hidden = !ver;
+    });
+    if (t === 'transferencia') opcoesCarteiras(form.carteira_destino_id, form.carteira_id.value, t);
+    resumoParcelas();
+  }
+  function prepararForm(tipo) {
+    form.reset();
+    fecharSugestoes();
+    S.tipo = tipo; S.autoCategoria = false; S.edicao = null;
+    $$('#segTipo button').forEach((b) => b.classList.toggle('ativo', b.dataset.tipo === tipo));
+    form.data.value = S.hoje;
+    form.valor.placeholder = '0,00';
+    opcoesCarteiras(form.carteira_id, '', tipo);
+    if (tipo !== 'transferencia') opcoesCategorias(form.categoria, tipo);
+    $('#dicaCategoria').textContent = '';
+    $('#segTipo').hidden = false;
+    $('#btnExcluirLanc').hidden = true;
+    $('#tituloLanc').textContent = 'Novo lançamento';
+    $('#fundoLanc').hidden = false;
+  }
+  function abrirForm() {
+    prepararForm('despesa');
+    if (S.filtro) form.carteira_id.value = S.filtro;
+    atualizarCampos();
+    form.descricao.focus();
+  }
+  function abrirEdicao(l) {
+    prepararForm(l.tipo);
+    S.edicao = { modo: 'editar', lanc: l };
+    $('#tituloLanc').textContent = l.compra_id ? 'Editar compra parcelada' : 'Editar lançamento';
+    $('#segTipo').hidden = true;
+    $('#btnExcluirLanc').hidden = false;
+    ['descricao', 'data', 'carteira_id', 'categoria', 'pessoa'].forEach((k) => { form.elements[k].value = l[k]; });
+    form.valor.value = paraCampo(l.valor);
+    form.n_parcelas.value = l.n_parcelas || 1;
+    atualizarCampos();
+    if (l.tipo === 'transferencia') form.carteira_destino_id.value = l.carteira_destino_id;
+  }
+  $('#btnExcluirLanc').addEventListener('click', () => {
+    const l = S.edicao.lanc;
+    confirmar(l.compra_id ? `"${l.descricao}" é uma compra parcelada. Excluir apaga todas as parcelas, inclusive as de outros meses. Continuar?` : `Excluir "${l.descricao}"?`,
+      () => chamar('api_excluirLancamento', l.id));
+  });
+  $('#segTipo').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button'); if (!b) return;
+    S.tipo = b.dataset.tipo;
+    $$('#segTipo button').forEach((x) => x.classList.toggle('ativo', x === b));
+    opcoesCarteiras(form.carteira_id, '', S.tipo);
+    if (S.tipo !== 'transferencia') opcoesCategorias(form.categoria, S.tipo);
+    $('#dicaCategoria').textContent = '';
+    atualizarCampos();
+  });
+  form.carteira_id.addEventListener('change', atualizarCampos);
+  form.categoria.addEventListener('change', () => { S.autoCategoria = false; $('#dicaCategoria').textContent = ''; atualizarCampos(); });
+
+  // ---------- autofill da descrição ----------
+  const normalizar = (t) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/\s+/g, ' ').trim();
+  const listaSug = $('#sugestoes');
+  let sugAtuais = [], sugFoco = -1;
+  function fecharSugestoes() {
+    listaSug.hidden = true; sugFoco = -1;
+    form.descricao.setAttribute('aria-expanded', 'false');
+    form.descricao.removeAttribute('aria-activedescendant');
+  }
+  // S.sugestoes já vem das mais usadas para as menos; quem começa com o texto passa na frente.
+  function abrirSugestoes() {
+    if (S.tipo === 'transferencia' || (S.edicao && S.edicao.modo === 'editar')) return;
+    const q = normalizar(form.descricao.value);
+    const nota = (s) => { const d = normalizar(s.descricao); return !q ? 1 : d.startsWith(q) ? 3 : d.includes(' ' + q) ? 2 : d.includes(q) ? 1 : 0; };
+    sugAtuais = S.sugestoes.filter((s) => s.tipo === S.tipo && nota(s) && normalizar(s.descricao) !== q)
+      .map((s, i) => ({ s, i, n: nota(s) })).sort((a, b) => b.n - a.n || a.i - b.i).slice(0, 6).map((x) => x.s);
+    if (!sugAtuais.length) { fecharSugestoes(); return; }
+    listaSug.innerHTML = sugAtuais.map((s, i) => `<li id="sug${i}" role="option" aria-selected="false" class="bolinha" style="--cor:${corDe(s.categoria)}" data-i="${i}">
+      <span>${esc(s.descricao)}</span><small>${esc(s.categoria)}</small></li>`).join('');
+    listaSug.hidden = false; sugFoco = -1;
+    form.descricao.setAttribute('aria-expanded', 'true');
+  }
+  function usarSugestao(s) {
+    form.descricao.value = s.descricao;
+    if (S.categorias.some((c) => c.nome === s.categoria && c.tipo === S.tipo)) { form.categoria.value = s.categoria; S.autoCategoria = true; $('#dicaCategoria').textContent = 'Igual à última vez'; }
+    if (!S.edicao && Array.from(form.carteira_id.options).some((o) => o.value === s.carteira_id)) form.carteira_id.value = s.carteira_id;
+    if (s.valor) form.valor.placeholder = 'última vez: ' + paraCampo(s.valor);
+    fecharSugestoes();
+    atualizarCampos();
+    form.valor.focus();
+  }
+  form.descricao.addEventListener('focus', abrirSugestoes);
+  form.descricao.addEventListener('input', abrirSugestoes);
+  form.descricao.addEventListener('keydown', (ev) => {
+    if (listaSug.hidden) return;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      sugFoco = (sugFoco + (ev.key === 'ArrowDown' ? 1 : -1) + sugAtuais.length) % sugAtuais.length;
+      $$('li', listaSug).forEach((li, i) => li.setAttribute('aria-selected', i === sugFoco));
+      form.descricao.setAttribute('aria-activedescendant', 'sug' + sugFoco);
+    } else if (ev.key === 'Enter' && sugFoco >= 0) { ev.preventDefault(); usarSugestao(sugAtuais[sugFoco]); }
+    else if (ev.key === 'Escape') { ev.stopPropagation(); fecharSugestoes(); }
+  });
+  // mousedown acontece antes do blur; sem isso a lista fecharia antes do toque valer
+  listaSug.addEventListener('mousedown', (ev) => { ev.preventDefault(); const li = ev.target.closest('li'); if (li) usarSugestao(sugAtuais[li.dataset.i]); });
+
+  // Descrição nova: pergunta ao servidor se alguma regra serve.
+  form.descricao.addEventListener('blur', () => { fecharSugestoes(); sugerirPelaDescricao(); });
+  async function sugerirPelaDescricao() {
+    const desc = form.descricao.value.trim();
+    if (!desc || S.tipo === 'transferencia') return;
+    const escolhaManual = () => form.categoria.value && !S.autoCategoria;
+    if (escolhaManual()) return;
+    try {
+      const cat = await chamar('api_sugerirCategoria', desc);
+      if (escolhaManual() || form.descricao.value.trim() !== desc) return; // o formulário mudou enquanto a resposta vinha
+      const existe = S.categorias.some((c) => c.nome === cat && c.tipo === S.tipo);
+      if (cat && existe) {
+        form.categoria.value = cat; S.autoCategoria = true;
+        $('#dicaCategoria').textContent = 'Sugerida pelo histórico';
+        atualizarCampos();
+      }
+    } catch (e) { /* sugestão é opcional */ }
+  }
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('button[type=submit]', form); btn.disabled = true;
+    const dados = Object.fromEntries(new FormData(form).entries());
+    dados.tipo = S.tipo;
+    if ($('[data-so=parcelas]', form).hidden) dados.n_parcelas = 1; // campo escondido não vale
+    const ed = S.edicao;
+    try {
+      if (ed && ed.modo === 'editar') await chamar('api_editarLancamento', ed.lanc.id, dados);
+      else await chamar('api_salvarLancamento', dados);
+      $('#fundoLanc').hidden = true;
+      toast(Number(dados.n_parcelas) > 1 && !ed ? `Compra salva em ${dados.n_parcelas} parcelas.` : 'Salvo.');
+      carregarTela(); carregarSugestoes();
+    } catch (e) { falhou(e); } finally { btn.disabled = false; }
+  });
+
+  // ---------- recorrentes ----------
+  const formRec = $('#formRec');
+  function carregarRecorrentes() {
+    return buscar($('#listaRec'), (recs) => {
+      $('#listaRec').innerHTML = recs.length ? `<div class="lista">${recs.map((r) => {
+        const periodo = r.fim ? `até ${mesCurto(r.fim)}` : 'sem fim';
+        return `<button class="item bolinha ${r.ativo ? '' : 'inativo'}" style="--cor:${corDe(r.categoria)}" data-rec="${esc(r.id)}">
+          <span class="desc">${esc(r.descricao)}</span><span class="valor">${SETA[r.tipo]}${brl.format(r.valor)}</span>
+          <span class="sub">dia ${r.dia} · ${esc(nomeCarteira(r.carteira_id))} · ${periodo}${r.ativo ? '' : ' · desativado'}</span><span class="sub dir">${esc(r.categoria)}</span></button>`;
+      }).join('')}</div>` : '<p class="vazio">Nenhum recorrente ainda.</p>';
+    }, 'api_listarRecorrentes');
+  }
+  async function abrirRecorrente(id) {
+    let r = null;
+    try { if (id) r = (await chamar('api_listarRecorrentes')).find((x) => x.id === id); } catch (e) { falhou(e); return; }
+    formRec.reset(); S.tipoRec = r ? r.tipo : 'despesa'; S.rec = r;
+    $$('#segTipoRec button').forEach((b) => b.classList.toggle('ativo', b.dataset.tipo === S.tipoRec));
+    $('#segTipoRec').hidden = !!r;
+    opcoesCarteiras(formRec.carteira_id, '', S.tipoRec);
+    opcoesCategorias(formRec.categoria, S.tipoRec);
+    formRec.inicio.value = S.hoje.slice(0, 7);
+    if (r) {
+      ['descricao', 'dia', 'carteira_id', 'categoria', 'inicio', 'fim'].forEach((k) => { formRec.elements[k].value = r[k]; });
+      formRec.valor.value = paraCampo(r.valor);
+    }
+    $('#tituloRec').textContent = r ? 'Editar recorrente' : 'Novo recorrente';
+    $('#btnAtivoRec').hidden = !r;
+    $('#btnAtivoRec').textContent = r && r.ativo ? 'Desativar' : 'Reativar';
+    $('#fundoRec').hidden = false;
+  }
+  $('#btnAtivoRec').addEventListener('click', async () => {
+    try {
+      await chamar('api_alternarRecorrente', S.rec.id, !S.rec.ativo);
+      $('#fundoRec').hidden = true; toast(S.rec.ativo ? 'Desativado.' : 'Reativado.'); carregarTela();
+    } catch (e) { falhou(e); }
+  });
+  $('#btnNovoRec').addEventListener('click', () => abrirRecorrente(''));
+  $('#segTipoRec').addEventListener('click', (ev) => {
+    const b = ev.target.closest('button'); if (!b) return;
+    S.tipoRec = b.dataset.tipo;
+    $$('#segTipoRec button').forEach((x) => x.classList.toggle('ativo', x === b));
+    opcoesCarteiras(formRec.carteira_id, '', S.tipoRec);
+    opcoesCategorias(formRec.categoria, S.tipoRec);
+  });
+  formRec.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const btn = $('button[type=submit]', formRec); btn.disabled = true;
+    const dados = Object.fromEntries(new FormData(formRec).entries());
+    dados.tipo = S.tipoRec;
+    if (S.rec) dados.id = S.rec.id;
+    try {
+      await chamar('api_salvarRecorrente', dados);
+      $('#fundoRec').hidden = true; toast('Recorrente salvo.'); carregarTela();
+    } catch (e) { falhou(e); } finally { btn.disabled = false; }
+  });
+  $('#btnGerarRec').addEventListener('click', async () => {
+    try {
+      const n = await chamar('api_gerarRecorrentesAgora');
+      toast(n ? `${n} lançamento(s) criado(s).` : 'Nada a lançar: os deste mês já existem.');
+    } catch (e) { falhou(e); }
+  });
+
+  // ---------- botões gerais ----------
+  $('#mesAnterior').addEventListener('click', () => { S.mes = somarMeses(S.mes, -1); carregarTela(); });
+  $('#mesSeguinte').addEventListener('click', () => { S.mes = somarMeses(S.mes, 1); carregarTela(); });
+  $('#fab').addEventListener('click', abrirForm);
+  $$('button[data-tela]').forEach((b) => b.addEventListener('click', () => irPara(b.dataset.tela)));
+  $$('[data-fechar]').forEach((b) => b.addEventListener('click', () => { b.closest('.fundo').hidden = true; }));
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') abrirMenuTema(false), $$('.fundo').forEach((f) => { f.hidden = true; }); });
+
+  iniciar();
+</script>

@@ -1,0 +1,19 @@
+# clasp: login do Google e ID do script
+.clasprc.json
+.clasp.json
+
+# dependencias
+node_modules/
+
+# copias e dados pessoais: ficam so no computador
+backup-ui-antiga/
+*.csv
+*.xlsx
+*.xls
+*.ods
+.env
+*.log
+
+# resultado dos testes de tela
+test-results/
+playwright-report/
